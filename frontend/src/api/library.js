@@ -1,6 +1,7 @@
 export const label = { fanqie: '番茄', qimao: '七猫' }
 export const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 export function read(key, fallback) { try { return JSON.parse(localStorage.getItem(key)) ?? fallback } catch { return fallback } }
+export function guideModalKey(userId) { return 'fanqie_guide_modal_seen_v1_' + userId }
 export async function api(path, body, method) {
   const prefix = location.pathname.startsWith('/novel/') && path.startsWith('/admin/users') ? '/novel' : ''
   const res = await fetch(`${prefix}/api${path}`, {credentials:'same-origin', method:method || (body ? 'POST' : 'GET'), ...(body ? {headers:{'Content-Type':'application/json'},body:JSON.stringify(body)} : {})})

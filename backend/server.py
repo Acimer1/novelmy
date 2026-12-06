@@ -16,6 +16,7 @@ import hashlib
 import secrets
 import re
 import threading
+import traceback
 import requests
 import websocket
 from pathlib import Path
@@ -416,6 +417,142 @@ def sync_files_to_web():
                     shutil.copy2(f, dst)
                     count += 1
     return count
+
+
+# ==================== 下载文件保留 7 天自动清理 ====================
+# 以物理文件的修改时间（mtime）为准：超过保留期的文件不论属于哪个用户都会删除，
+# 同时删除所有用户引用该文件的下载记录。新下载的文件 mtime 是新的，不受影响。
+
+RETENTION_DAYS = int(os.environ.get('NOVELMY_RETENTION_DAYS', '7'))
+CLEANUP_INTERVAL = 3600
+_cleanup_lock = threading.Lock()
+_cleanup_started = False
+
+
+def _has_recent_reference(conn, file_name, retention_days):
+    """是否仍有未过期记录引用该文件（保护共享文件，避免误删别人刚下载的书）"""
+    row = conn.execute(
+        "SELECT 1 FROM downloads WHERE file_name=? AND download_time > datetime('now', ?) LIMIT 1",
+        (file_name, f'-{int(retention_days)} days'),
+    ).fetchone()
+    return row is not None
+
+
+def _file_in_running_split(file_name):
+    """该文件是否正被进行中的分卷任务读取"""
+    with _split_lock:
+        for t in _split_tasks.values():
+            if t.get('status') == 'running' and Path(t.get('source', '')).name == file_name:
+                return True
+    return False
+
+
+def _split_dir_in_use(book_name):
+    """该书的目录是否正被进行中的分卷任务写入"""
+    with _split_lock:
+        return any(t.get('status') == 'running' and t.get('book_name') == book_name
+                   for t in _split_tasks.values())
+
+
+def cleanup_expired_files(retention_days=None):
+    """删除修改时间超过保留期的文件，并清理所有用户的对应下载记录。
+
+    扫描 web 小说目录、web 分卷目录和桌面程序下载目录；只删除文件 mtime 过期的条目。
+    返回 {'files': 删除文件数, 'rows': 删除记录数, 'skipped': 跳过数, 'dirs': 删除空目录数}。
+    """
+    days = RETENTION_DAYS if retention_days is None else int(retention_days)
+    cutoff = time.time() - days * 86400
+    stats = {'files': 0, 'rows': 0, 'skipped': 0, 'dirs': 0}
+
+    candidates = []  # (path, kind, owner)
+    for d in (WEB_DIR, DOWNLOAD_DIR):
+        try:
+            for pattern in ('*.txt', '*.epub'):
+                for p in d.glob(pattern):
+                    if p.is_file():
+                        candidates.append((p, 'novel', None))
+        except OSError:
+            pass
+
+    split_root = WEB_DIR / 'split'
+    split_dirs = []
+    if split_root.is_dir():
+        try:
+            for book_dir in split_root.iterdir():
+                if not book_dir.is_dir():
+                    continue
+                split_dirs.append(book_dir)
+                for p in book_dir.iterdir():
+                    if p.is_file():
+                        candidates.append((p, 'split', book_dir.name))
+        except OSError:
+            pass
+
+    conn = sqlite3.connect(str(DB_PATH), timeout=30)
+    try:
+        for path, kind, owner in candidates:
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            if mtime >= cutoff:
+                continue
+            if kind == 'split':
+                if _split_dir_in_use(owner):
+                    stats['skipped'] += 1
+                    continue
+            elif _file_in_running_split(path.name):
+                stats['skipped'] += 1
+                continue
+            if kind != 'split' and _has_recent_reference(conn, path.name, days):
+                stats['skipped'] += 1
+                continue
+            try:
+                path.unlink()
+            except OSError:
+                stats['skipped'] += 1
+                continue
+            stats['files'] += 1
+            if kind != 'split':
+                cur = conn.execute('DELETE FROM downloads WHERE file_name=?', (path.name,))
+                if cur.rowcount and cur.rowcount > 0:
+                    stats['rows'] += cur.rowcount
+        conn.commit()
+    finally:
+        conn.close()
+
+    for book_dir in split_dirs:
+        try:
+            if book_dir.is_dir() and not any(book_dir.iterdir()):
+                book_dir.rmdir()
+                stats['dirs'] += 1
+        except OSError:
+            pass
+
+    if stats['files'] or stats['rows']:
+        print(f"[cleanup] 清理完成: 文件 {stats['files']} 个, 记录 {stats['rows']} 条, "
+              f"跳过 {stats['skipped']} 个, 空目录 {stats['dirs']} 个")
+    return stats
+
+
+def _cleanup_loop():
+    while True:
+        try:
+            cleanup_expired_files()
+        except Exception:
+            traceback.print_exc()
+        time.sleep(CLEANUP_INTERVAL)
+
+
+def start_cleanup_worker():
+    """启动唯一的后台清理线程（守护线程，随进程退出）"""
+    global _cleanup_started
+    with _cleanup_lock:
+        if _cleanup_started:
+            return False
+        _cleanup_started = True
+    threading.Thread(target=_cleanup_loop, name='retention-cleanup', daemon=True).start()
+    return True
 
 
 def record_download_for_user(user_id, book_name, author, book_id, file_name, file_size, source='fanqie'):
@@ -1632,13 +1769,24 @@ def main():
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument('--port', type=int, default=5000)
+    parser.add_argument('--cleanup-once', action='store_true',
+                        help='只执行一次过期文件清理后退出')
     args = parser.parse_args()
 
     print("初始化数据库...")
     init_db()
 
+    if args.cleanup_once:
+        print(f"执行一次过期文件清理（保留 {RETENTION_DAYS} 天）...")
+        stats = cleanup_expired_files()
+        print(f"清理结果: {stats}")
+        return
+
     print("同步已下载文件...")
     sync_files_to_web()
+
+    print(f"启动过期文件清理任务（保留 {RETENTION_DAYS} 天，每小时检查）...")
+    start_cleanup_worker()
 
     print("启动exe...")
     start_exe()
@@ -1648,3 +1796,7 @@ def main():
     print("=" * 50)
 
     app.run(host='0.0.0.0', port=args.port, threaded=True)
+
+
+if __name__ == '__main__':
+    main()
