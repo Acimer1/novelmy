@@ -7,6 +7,7 @@
 
 import os
 import io
+import sys
 import json
 import time
 import shutil
@@ -26,6 +27,15 @@ from flask_cors import CORS
 from .qimao_api import QimaoApiClient
 from .qimao_downloader import QimaoBookDownloader
 from .fanqie_py import FanqiePyDownloader, file_name_for as fanqie_file_name
+
+# Windows 下 stdout 重定向到文件时默认用 GBK；vendor 下载器的进度输出包含
+# ░、✓ 等 GBK 无法编码的字符，写入时会抛 UnicodeEncodeError 并让整个任务
+# 失败（文件其实已生成）。只放宽错误处理，不改变原编码。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors='backslashreplace')
+    except (AttributeError, ValueError):
+        pass
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 app = Flask(__name__, root_path=str(PROJECT_ROOT), static_folder='web_static')
