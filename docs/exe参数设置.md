@@ -135,3 +135,28 @@ wry 总是把这个**非空**字符串传给 `CreateCoreWebView2EnvironmentWithO
 - exe 无数字签名（NotSigned），Patch 不影响运行。
 - 若以后更换/更新 exe，需重新执行 Patch（偏移可能变化，需重新定位字符串）。
 - 该 Patch 使 exe 自身携带调试参数，即使被 `server.py` 杀进程后以任意方式重启，CDP 依然会打开（比环境变量方式更健壮）。
+
+## 七、2026-12-11 更新到 2026.12.9-809
+
+| 项目 | 值 |
+|------|-----|
+| 新 exe 版本 | `2026.12.9-809-r905`（unsigned） |
+| 文件大小 | 27,538,944 字节 |
+| 调试参数偏移 | `20231600`（仍为 153 字节原串 → 53 字节参数 + 100 字节 0x00） |
+| 旧版备份 | `fanqie-desktop.exe.orig`（16,734,208 字节，2026.7.26-709） |
+| 新 exe 原始备份 | `%TEMP%\fanqie_upd\fanqie-desktop-patched.exe`（仅含调试参数 Patch） |
+
+同时把内置更新地址的域名改成了回环地址，避免应用内自动更新覆盖掉调试参数：
+
+- 原串：`https://github.com/POf-L/Fanqie-novel-Downloader/releases/download/unsigned/latest.json`
+- 现串：`https://127.0.0.10/...`（偏移 `20158274`，仅替换等长主机名）
+- 更新检查会失败，但不会再自动替换本地 exe；需要升级时手动下载新 exe，并重新执行上述两处 Patch。
+
+### 正文下载已改走后端
+
+2026-12-11 上游更换了正文签名，809 版三路内容接口分别报 `invalid_json` / `http_client_error` / `code=110`，exe 无法再生成正文。后端改为：
+
+- 搜索、详情：仍走 CDP/`fanqie-desktop.exe`；
+- 正文：`backend/fanqie_py.py` 调用 `backend/vendor/fanqie_all.py`（Apache-2.0）直接下载并解密，任务状态并入 `/api/jobs`。
+
+因此 exe 的调试端口仍是必需项；升级 exe 后必须先重新 Patch，否则搜索与详情会失效。
