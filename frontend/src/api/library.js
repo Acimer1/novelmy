@@ -22,16 +22,23 @@ export async function download(source, body, report, quota, active = () => true)
   if (!active()) return
   quota(d.quota)
   if (source==='qimao') return `文件已生成：${d.file_name}`
-  let done = d.status==='done'
+  const OK=['done','completed'], FAIL=['error','failed','canceled','cancelled']
+  let done=OK.includes(d.status)
   for(let i=0; !done && i<150; i++) {
     report('任务已接受，正在等待文件…'); await delay(2000); if (!active()) return
     const {items=[]} = await api('/jobs'); if (!active()) return
     const job=items.find(j=>d.job_id && j.id===d.job_id) || items.find(j=>String(j.book_id)===String(d.book_id))
     if (!job) continue
-    if (['error','failed'].includes(job.status)) return '任务失败，后台将校验文件。请稍后查看「文件」。'
-    done=job.status==='done'; if (!done) { report(`下载进度　${Math.floor(job.progress||0)}%`); await delay(400) }
+    if (FAIL.includes(job.status)) return `任务失败：${job.error||job.message||'请稍后重试。'}`
+    if (job.status==='partial') {
+      const n=job.missing ?? (job.missing_chapters||[]).length
+      const names=(job.missing_chapters||[]).slice(0,3).map(c=>c.title).filter(Boolean).join('、')
+      return `本章下载失败${names?'：'+names+(n>3?' 等':''):''}（共缺失 ${n} 章），可到「我的文件」点击「补全下载」重试。`
+    }
+    if (OK.includes(job.status) && (job.missing||0)>0) return `本章下载失败：缺失 ${job.missing} 章，可到「我的文件」点击「补全下载」重试。`
+    done=OK.includes(job.status); if (!done) { report(`下载进度　${Math.floor(job.progress||0)}%`); await delay(400) }
   }
-  if (!done) return '任务已提交，后台仍在校验，请稍后查看「文件」。'
+  if (!done) return '任务已提交，后台仍在下载，请稍后查看「文件」。'
   const rec=await api('/finish_download',{book_id:d.book_id,book_name:d.book_name,author:d.author||'',file_name:`${d.book_name} - ${d.author||''}.${body.format}`})
   return rec.file_found ? '文件已生成，可前往「文件」下载。' : '任务已结束，文件仍在校验。'
 }

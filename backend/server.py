@@ -25,6 +25,7 @@ from flask import Flask, request, jsonify, send_file, session, g
 from flask_cors import CORS
 from .qimao_api import QimaoApiClient
 from .qimao_downloader import QimaoBookDownloader
+from .fanqie_py import FanqiePyDownloader, file_name_for as fanqie_file_name
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 app = Flask(__name__, root_path=str(PROJECT_ROOT), static_folder='web_static')
@@ -41,8 +42,9 @@ DB_PATH = PROJECT_ROOT / 'data' / 'app.db'
 CDP_PORT = 9222
 
 # 联调目录由本地测试入口创建，不读取桌面程序的历史下载记录。
-if os.environ.get('NOVELMY_TEST_ROOT'):
-    _root = Path(os.environ['NOVELMY_TEST_ROOT']).resolve(strict=True)
+TEST_ROOT = os.environ.get('NOVELMY_TEST_ROOT')
+if TEST_ROOT:
+    _root = Path(TEST_ROOT).resolve(strict=True)
     DB_PATH = _root / 'app.db'
     WEB_DIR = _root / 'web'
     DOWNLOAD_DIR = _root / 'downloads'
@@ -58,6 +60,10 @@ DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 # Qimao (灵猫/七猫) 配置
 qimao_api = QimaoApiClient()
 qimao_downloader = QimaoBookDownloader(qimao_api)
+
+# 番茄正文改用纯 Python 下载器（桌面程序内容接口 2026-12 起被上游签名变更打断）
+FANQIE_PY_DIR = (_root / 'fanqie_py') if TEST_ROOT else (PROJECT_ROOT / 'data' / 'fanqie_py')
+fanqie_py = FanqiePyDownloader(FANQIE_PY_DIR)
 
 
 # ==================== 数据库 ====================
@@ -133,6 +139,17 @@ def init_db():
         conn.execute('ALTER TABLE downloads ADD COLUMN source TEXT DEFAULT "fanqie"')
     except sqlite3.OperationalError:
         pass
+
+    # 迁移：记录缺失章节（partial），支持从「我的文件」重试补全
+    for ddl in (
+        'ALTER TABLE downloads ADD COLUMN status TEXT DEFAULT "done"',
+        'ALTER TABLE downloads ADD COLUMN missing_count INTEGER DEFAULT 0',
+        'ALTER TABLE downloads ADD COLUMN missing_chapters TEXT DEFAULT ""',
+    ):
+        try:
+            conn.execute(ddl)
+        except sqlite3.OperationalError:
+            pass
 
     conn.commit()
     conn.close()
@@ -577,12 +594,21 @@ def record_download_for_user(user_id, book_name, author, book_id, file_name, fil
 
 
 def _file_row_dict(r):
+    status = r['status'] or 'done'
+    try:
+        missing_chapters = json.loads(r['missing_chapters'] or '[]')
+    except (ValueError, TypeError):
+        missing_chapters = []
     return {
+        'book_id': r['book_id'],
         'book_name': r['book_name'],
         'author': r['author'],
         'file_name': r['file_name'],
         'size': r['file_size'],
         'source': r['source'] or 'fanqie',
+        'status': status,
+        'missing': r['missing_count'] or 0,
+        'missing_chapters': missing_chapters if status == 'partial' else [],
         'mtime': r['download_time']
     }
 
@@ -590,7 +616,8 @@ def _file_row_dict(r):
 def get_file_list_for_user(user_id, page=None, per_page=20):
     """获取指定用户的文件列表；page=None 返回全量（兼容旧调用），page 给定返回 (files, total, page)"""
     db = get_db()
-    base_sql = ('SELECT book_name, author, file_name, file_size, source, download_time '
+    base_sql = ('SELECT book_id, book_name, author, file_name, file_size, source, '
+                'status, missing_count, missing_chapters, download_time '
                 'FROM downloads WHERE user_id=? ORDER BY download_time DESC')
     if page is None:
         rows = db.execute(base_sql, (user_id,)).fetchall()
@@ -679,8 +706,12 @@ def _find_download_file(book_name, author, fmt):
     return None
 
 
-def _record_verified_file(user_id, book_id, book_name, author, path):
-    """校验成功：把物理文件补写/更新到用户下载记录（后台线程专用连接）"""
+def _record_verified_file(user_id, book_id, book_name, author, path,
+                          status='done', missing=0, missing_chapters=None):
+    """校验成功：把物理文件补写/更新到用户下载记录（后台线程专用连接）。
+
+    status='partial' 表示文件已生成但仍有章节缺失；缺失明细存 JSON，供文件页提示与补全。
+    """
     conn = sqlite3.connect(str(DB_PATH), timeout=10)
     try:
         row = conn.execute(
@@ -688,17 +719,21 @@ def _record_verified_file(user_id, book_id, book_name, author, path):
             (user_id, str(book_id))
         ).fetchone()
         size = path.stat().st_size
+        detail = json.dumps((missing_chapters or [])[:300], ensure_ascii=False)
         if row:
             conn.execute(
                 'UPDATE downloads SET book_name=?, author=?, file_name=?, file_size=?, '
-                'download_time=CURRENT_TIMESTAMP WHERE id=?',
-                (book_name, author, path.name, size, row[0])
+                'status=?, missing_count=?, missing_chapters=?, download_time=CURRENT_TIMESTAMP '
+                'WHERE id=?',
+                (book_name, author, path.name, size, status, int(missing or 0), detail, row[0])
             )
         else:
             conn.execute(
-                'INSERT INTO downloads (user_id, book_name, author, book_id, file_name, file_size, source) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?)',
-                (user_id, book_name, author, str(book_id), path.name, size, 'fanqie')
+                'INSERT INTO downloads (user_id, book_name, author, book_id, file_name, file_size, '
+                'source, status, missing_count, missing_chapters) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (user_id, book_name, author, str(book_id), path.name, size, 'fanqie',
+                 status, int(missing or 0), detail)
             )
         conn.commit()
     finally:
@@ -1118,23 +1153,156 @@ def api_book_detail():
     return jsonify(detail)
 
 
+# ==================== 番茄 Python 下载任务（进程内队列） ====================
+# 桌面程序内容接口失效期间，正文由 backend/fanqie_py.py 下载。
+# 任务状态与 exe 的 /api/jobs 返回合并，前端无需区分来源。
+_py_jobs = {}
+_py_jobs_lock = threading.Lock()
+_PY_JOB_KEEP = 100
+
+
+def _now_iso():
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+
+
+def _py_job_update(job, **kwargs):
+    with _py_jobs_lock:
+        job.update(kwargs)
+
+
+def _prune_py_jobs():
+    with _py_jobs_lock:
+        if len(_py_jobs) <= _PY_JOB_KEEP:
+            return
+        finished = sorted(
+            (j.get('finished_at') or '', jid)
+            for jid, j in _py_jobs.items()
+            if j.get('status') in ('done', 'partial', 'failed', 'canceled')
+        )
+        for _, jid in finished[:len(_py_jobs) - _PY_JOB_KEEP]:
+            _py_jobs.pop(jid, None)
+
+
+def _run_py_job(job, user_id, book_id, book_name, author, fmt):
+    _py_job_update(job, status='running')
+    try:
+        result = fanqie_py.download_book(
+            book_id, book_name, author, fmt, WEB_DIR,
+            on_progress=lambda pct, done, total: _py_job_update(
+                job, progress=pct, progress_done=done, progress_total=total),
+        )
+        path = result['path']
+        missing = int(result.get('missing', 0) or 0)
+        missing_chapters = result.get('missing_chapters') or []
+        locked = int(result.get('locked', 0) or 0)
+        status = 'partial' if missing else 'done'
+        _record_verified_file(user_id, book_id, book_name, author, path,
+                              status=status, missing=missing,
+                              missing_chapters=missing_chapters)
+        _cancel_download_verify(user_id, book_id)
+        _py_job_update(job, status=status, progress=100,
+                       file_name=path.name, file_size=path.stat().st_size,
+                       missing=missing, missing_chapters=missing_chapters[:300],
+                       locked=locked,
+                       message='' if not missing else
+                       f'本章下载失败：缺失 {missing} 章，可在「我的文件」重试补全。',
+                       finished_at=_now_iso())
+        print(f'[py-download] {"部分完成" if missing else "完成"}: {path.name} '
+              f'({path.stat().st_size} bytes, 缺失 {missing} 章, 锁定 {locked} 章)')
+        if missing:
+            print(f'[py-download] 缺失章节: ' +
+                  '、'.join((c.get("title") or c.get("id"))[:20] for c in missing_chapters[:10]))
+    except Exception as exc:
+        _py_job_update(job, status='failed', error=str(exc), message=str(exc),
+                       finished_at=_now_iso())
+        print(f'[py-download] 失败: user={user_id} book={book_id} {exc}')
+
+
+def _start_py_job(user_id, book_id, book_name, author, fmt, state, is_admin, retry=False):
+    """扣次/占位后启动后台下载，返回 (job_id, quota)。retry=True 不扣次、不新建记录。"""
+    job_id = 'py-' + secrets.token_hex(8)
+    filename = fanqie_file_name(book_name, author, fmt)
+    db = get_db()
+    if retry:
+        # 补全：沿用原记录，不扣次数、不动文件大小（旧文件在补全期间仍可下载）
+        new_quota = g.user['download_quota']
+    elif state['state'] == 'placeholder':
+        new_quota = g.user['download_quota']
+        db.execute(
+            'UPDATE downloads SET book_name=?, author=?, file_name=?, source=?, download_time=CURRENT_TIMESTAMP '
+            'WHERE id=?',
+            (book_name, author, filename, 'fanqie', state['id'])
+        )
+    elif is_admin:
+        new_quota = g.user['download_quota']
+        record_download_for_user(g.user['id'], book_name, author, book_id,
+                                 filename, file_size=0)
+    else:
+        new_quota = g.user['download_quota'] - 1
+        db.execute('UPDATE users SET download_quota=? WHERE id=?', (new_quota, g.user['id']))
+        record_download_for_user(g.user['id'], book_name, author, book_id,
+                                 filename, file_size=0)
+    db.commit()
+
+    job = {
+        'id': job_id,
+        'user_id': user_id,
+        'book_id': str(book_id),
+        'book_name': book_name,
+        'author': author,
+        'kind': 'single',
+        'file_format': fmt,
+        'status': 'queued',
+        'progress': 0,
+        'progress_done': 0,
+        'progress_total': 0,
+        'missing': 0,
+        'missing_chapters': [],
+        'locked': 0,
+        'retry': bool(retry),
+        'output_filename': filename,
+        'created_at': _now_iso(),
+    }
+    with _py_jobs_lock:
+        _py_jobs[job_id] = job
+    _prune_py_jobs()
+    threading.Thread(target=_run_py_job,
+                     args=(job, user_id, book_id, book_name, author, fmt),
+                     name='fanqie-py-download', daemon=True).start()
+    return job_id, new_quota
+
+
 def _check_user_download_state(user_id, book_id):
     """
     检查用户对某本书的下载状态，防止重复下载。
     返回 dict:
       - {'state': 'completed', 'file_name': ..., 'book_name': ...}  已下载完成
+      - {'state': 'partial', 'missing': N, ...}                    有缺失章节，可补全
       - {'state': 'in_progress'}                                  正在下载中
       - {'state': 'placeholder', 'id': ...}                       上次占位(未完成)
       - {'state': 'free'}                                          可下载
     """
     db = get_db()
+    # 0) 是否有本用户正在运行的 Python 下载任务（内存任务）
+    with _py_jobs_lock:
+        for job in _py_jobs.values():
+            if (job.get('user_id') == user_id
+                    and str(job.get('book_id')) == str(book_id)
+                    and job.get('status') in ('queued', 'running')):
+                return {'state': 'in_progress'}
+
     # 1) 数据库里是否有已完成的下载记录（file_size>0）
     row = db.execute(
-        "SELECT id, file_name, book_name FROM downloads "
+        "SELECT id, file_name, book_name, status, missing_count FROM downloads "
         "WHERE user_id=? AND book_id=? AND file_size>0 LIMIT 1",
         (user_id, book_id)
     ).fetchone()
     if row:
+        if (row['status'] or 'done') == 'partial':
+            return {'state': 'partial',
+                    'file_name': row['file_name'],
+                    'book_name': row['book_name'],
+                    'missing': row['missing_count'] or 0}
         return {'state': 'completed',
                 'file_name': row['file_name'],
                 'book_name': row['book_name']}
@@ -1222,6 +1390,15 @@ def api_download():
             'in_progress': True,
             'book_id': book_id,
         }), 409
+    if state['state'] == 'partial':
+        return jsonify({
+            'error': f"《{state.get('book_name') or '该书'}》还有 {state.get('missing') or '若干'} 章未下载完成，"
+                     "请到「我的文件」点击「补全下载」。",
+            'partial': True,
+            'missing': state.get('missing', 0),
+            'book_id': book_id,
+            'file_name': state.get('file_name'),
+        }), 409
 
     # 获取书籍信息
     detail = invoke_tauri('book_detail', {'book_id': book_id})
@@ -1231,67 +1408,84 @@ def api_download():
     book_name = detail.get('book_name', '')
     author = detail.get('author', '')
 
-    # 创建下载任务
-    save_dir = str(DOWNLOAD_DIR).replace('\\', '/')
-    result = invoke_tauri('create_download', {
-        'book_id': book_id,
-        'book_name': book_name,
-        'author': author,
-        'book_input': book_id,
-        'save_dir': save_dir,
-        'file_format': fmt,
-        'overwrite_existing': True,
-        'chapter_start': None,
-        'chapter_end': None
-    })
-
-    if 'error' in result:
-        return jsonify({'error': f'创建下载任务失败: {result["error"]}'}), 500
-
-    # 下载任务创建成功，扣减次数 + 占位写库（前端 finish_download 兜底，防列表缺失）
-    db = get_db()
-    is_admin = g.user['is_admin']
-    # 占位状态：上次任务留下 file_size=0 的记录，本次不重复扣 quota
+    # 桌面程序内容接口已失效：正文改由后端 Python 下载器生成，任务状态并入 /api/jobs。
     reuse_placeholder = (state['state'] == 'placeholder')
-    if reuse_placeholder:
-        new_quota = g.user['download_quota']
-        db.execute(
-            'UPDATE downloads SET book_name=?, author=?, file_name=?, source=?, download_time=CURRENT_TIMESTAMP '
-            'WHERE id=?',
-            (book_name, author, f"{book_name} - {author}.{fmt}", 'fanqie', state['id'])
-        )
-    elif is_admin:
-        # 管理员不扣 quota
-        new_quota = g.user['download_quota']
-        record_download_for_user(g.user['id'], book_name, author, book_id,
-                                 f"{book_name} - {author}.{fmt}", file_size=0)
-    else:
-        new_quota = g.user['download_quota'] - 1
-        db.execute('UPDATE users SET download_quota=? WHERE id=?', (new_quota, g.user['id']))
-        record_download_for_user(g.user['id'], book_name, author, book_id,
-                                 f"{book_name} - {author}.{fmt}", file_size=0)
-    db.commit()
-
-    # 60 秒后确认文件是否真的生成；没生成就重新触发下载（不重复扣配额）
-    _schedule_download_verify(g.user['id'], book_id, book_name, author, fmt)
+    job_id, new_quota = _start_py_job(
+        g.user['id'], book_id, book_name, author, fmt, state, g.user['is_admin'])
 
     return jsonify({
         'success': True,
-        'job_id': result.get('id', ''),
+        'job_id': job_id,
         'book_name': book_name,
         'author': author,
         'book_id': book_id,
-        'status': result.get('status', 'queued'),
+        'status': 'queued',
         'quota': new_quota,
         'reused_placeholder': reuse_placeholder
     })
+
+
+@app.route('/api/download/retry', methods=['POST'])
+@login_required
+def api_download_retry():
+    """补全下载：只重跑缺失章节（章节缓存自动续传），不扣次数、不新建记录。"""
+    data = request.get_json() or {}
+    book_id = str(data.get('book_id') or '').strip()
+    if not book_id:
+        return jsonify({'error': '缺少book_id'}), 400
+
+    db = get_db()
+    rec = db.execute(
+        'SELECT id, book_id, book_name, author, file_name, file_size, status '
+        'FROM downloads WHERE user_id=? AND book_id=? ORDER BY id DESC LIMIT 1',
+        (g.user['id'], book_id)
+    ).fetchone()
+    if not rec:
+        return jsonify({'error': '没有找到这本书的下载记录'}), 404
+    if (rec['file_size'] or 0) <= 0:
+        return jsonify({'error': '这本书还没有生成文件，请重新下载'}), 409
+    if (rec['status'] or 'done') != 'partial':
+        return jsonify({'error': '这本书没有待补全的章节'}), 409
+
+    with _py_jobs_lock:
+        for job in _py_jobs.values():
+            if (job.get('user_id') == g.user['id']
+                    and str(job.get('book_id')) == book_id
+                    and job.get('status') in ('queued', 'running')):
+                return jsonify({'error': '这本书正在下载中，请稍候再试',
+                                'in_progress': True, 'book_id': book_id}), 409
+
+    fmt = 'epub' if str(rec['file_name'] or '').lower().endswith('.epub') else 'txt'
+    book_name = rec['book_name'] or ''
+    author = rec['author'] or ''
+    if not book_name:
+        return jsonify({'error': '下载记录缺少书名，无法补全'}), 400
+
+    job_id, new_quota = _start_py_job(
+        g.user['id'], book_id, book_name, author, fmt,
+        {'state': 'retry'}, g.user['is_admin'], retry=True)
+    return jsonify({'success': True, 'job_id': job_id, 'book_id': book_id,
+                    'book_name': book_name, 'status': 'queued', 'quota': new_quota})
 
 
 @app.route('/api/jobs')
 @login_required
 def api_jobs():
     result = invoke_tauri('list_jobs', {})
-    return jsonify(result)
+    if isinstance(result, list):
+        payload = {'items': result}
+    elif isinstance(result, dict):
+        payload = dict(result)
+        if not isinstance(payload.get('items'), list):
+            payload['items'] = payload.get('jobs') if isinstance(payload.get('jobs'), list) else []
+    else:
+        payload = {'items': []}
+
+    with _py_jobs_lock:
+        mine = [{k: v for k, v in job.items() if k != 'user_id'}
+                for job in _py_jobs.values() if job.get('user_id') == g.user['id']]
+    payload['items'] = mine + payload['items']
+    return jsonify(payload)
 
 
 def _repair_placeholder_records(user_id):

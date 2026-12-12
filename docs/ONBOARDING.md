@@ -14,9 +14,9 @@
 flowchart LR
     UI[浏览器：web_static/index.html] --> API[Flask：backend/server.py]
     API <-->|会话、配额、文件归属| DB[(data/app.db)]
-    API -->|提交或查询任务：本机 CDP| EXE[fanqie-desktop.exe]
-    EXE --> SRC[用户下载目录 FanqieNovels]
-    SRC -->|后端同步| WEB[data/novel_cache]
+    API <-->|搜索、详情、任务状态：本机 CDP| EXE[fanqie-desktop.exe]
+    API -->|请求内执行| FQ[番茄 Python 下载器 backend/fanqie_py.py]
+    FQ -->|生成 TXT / EPUB，由路由写入| WEB[data/novel_cache]
     API -->|请求内执行| QM[七猫 API 客户端与下载器]
     QM -->|生成 TXT / EPUB，由路由写入| WEB
     WEB -->|经文件接口返回| UI
@@ -24,16 +24,16 @@ flowchart LR
 
 ## 顺着一次番茄下载读源码
 
-1. 从 [SourceShelf.vue](../frontend/src/pages/SourceShelf.vue) 的下载确认进入 [library.js](../frontend/src/api/library.js) 的 `download()`，跟踪任务提交和 `/api/jobs` 的轮询。拿到 `job_id` 意味着桌面程序接受了任务，不代表已有文件可下载。
-2. 在 [backend/server.py](../backend/server.py) `api_download()` → `_check_user_download_state()`：前者查配额、创建任务；后者区分当前用户已有的完成记录、未完成占位和桌面端正在运行的任务。判断重复扣次的问题从这里开始。
-3. 文件未出现在列表时，分开查三处：桌面程序是否已写到 `%USERPROFILE%\Downloads\FanqieNovels`，`sync_files_to_web()` 是否已将文件复制到 Web 目录，当前用户的 `downloads` 记录是否仍为零字节占位。`_verify_download_job()` 是后端校验入口，`api_finish_download()` 是前端通知的接收端。
-4. 对照 `qimao_download_start()`：七猫处理函数等待 `QimaoBookDownloader.download_book()` 返回文件内容，写盘、更新数据库后才返回成功。排查七猫请求缓慢应看这一调用，而不是桌面任务队列。
+1. 从 [SourceShelf.vue](../frontend/src/pages/SourceShelf.vue) 的下载确认进入 [library.js](../frontend/src/api/library.js) 的 `download()`，跟踪任务提交和 `/api/jobs` 的轮询。拿到 `job_id` 只代表后端已排队，不代表已有文件可下载。
+2. 在 [backend/server.py](../backend/server.py) `api_download()` → `_check_user_download_state()`：前者查配额，后者区分当前用户已有的完成记录、未完成占位和正在运行的任务。随后 `_start_py_job()` 扣次、写占位并启动后台线程；`_run_py_job()` 调用 [fanqie_py.py](../backend/fanqie_py.py) 下载正文（任务内部 3 路并行取章节，每线程独立 Pace，`_LockedPool` 串行化设备池；待下载少于 8 章走串行）。判断重复扣次的问题从这里开始。
+3. 文件未出现在列表时，依次查：`data/fanqie_py/store/` 是否已有章节缓存、`fanqie_py.download_book()` 是否因 0 章成功而抛错、`downloads` 记录是否仍为零字节占位。`_record_verified_file()` 在任务结束时补写记录；`missing>0` 时任务为 `partial`，记录带缺失章节，文件页的「补全下载」调用 `api_download_retry()`（不扣次）重跑缓存中缺失的章节。`api_finish_download()` 是前端通知的接收端。
+4. 对照 `qimao_download_start()`：七猫处理函数等待 `QimaoBookDownloader.download_book()` 返回文件内容，写盘、更新数据库后才返回成功。排查七猫请求缓慢应看这一调用，而不是番茄的后台任务。
 
 ## 按改动定位
 
 | 要改什么 | 先读哪里 |
 |---|---|
-| 下载格式、章节拼装 | 七猫读 [qimao_downloader.py](../backend/qimao_downloader.py)；番茄读 `api_download()` 传给桌面程序的参数 |
+| 下载格式、章节拼装 | 七猫读 [qimao_downloader.py](../backend/qimao_downloader.py)；番茄读 [fanqie_py.py](../backend/fanqie_py.py) 与 [vendor/fanqie_all.py](../backend/vendor/fanqie_all.py) |
 | 登录、卡密或下载次数 | [backend/server.py](../backend/server.py) 的 `init_db()`、`current_user()`、`card_redeem()`，再看两条下载路径各自的扣次时机 |
 | 我的文件、下载链接 | `api_files()` 负责用户列表；前端根据 `source` 选择番茄或七猫的文件接口 |
 | 分卷进度或数量限制 | `novels_split_start()` → `_do_split()` → `novels_split_status()`；服务重启后内存中的任务 ID 失效 |

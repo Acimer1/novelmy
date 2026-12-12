@@ -50,7 +50,17 @@ def setup():
             return {'items': jobs}
         raise ValueError(action)
 
+    def py_download(book_id, book_name, author, fmt, out_dir, on_progress=None):
+        name = s.fanqie_file_name(book_name, author, fmt)
+        path = s.WEB_DIR / name
+        path.write_bytes(content(fmt))
+        if on_progress:
+            on_progress(100, 1, 1)
+        return {'path': path, 'done': 1, 'total': 1, 'missing': 0,
+                'missing_chapters': [], 'locked': 0}
+
     s.invoke_tauri = desktop
+    s.fanqie_py.download_book = py_download
     s.resolve_short_url = lambda url: {'url': url}
     s.get_cdp_ws_url = lambda: None
     s.check_exe = lambda: False

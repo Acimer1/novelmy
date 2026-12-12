@@ -46,12 +46,12 @@ $env:CHROME_BIN = Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows\Curren
 
 - **页面与请求。** [App.vue](frontend/src/App.vue) 管理登录态、当前页、主题和配额；已访问的两个书源页切换时只隐藏不销毁，避免丢失正在进行的下载。[SourceShelf.vue](frontend/src/pages/SourceShelf.vue) 管理搜索、格式、确认及逐条批量提交；[library.js](frontend/src/api/library.js) 负责书源字段归一化和番茄轮询。改下载协议时同时核对这两处和 Flask 路由。指南文案与跳转在 [GuidePage.vue](frontend/src/pages/GuidePage.vue)。
 - **认证与归属。** Flask session 中的 `sid` 关联 SQLite 的 `sessions`、`users`；受保护路由通过 `g.user` 取得当前用户。`init_db()` 同时负责建表和兼容已有库，没有独立的迁移命令。`downloads` 记录文件归属和来源，物理文件共享存放；用户列表和取回接口不能用一次全目录扫描替代。
-- **番茄：接受任务不等于可取文件。** `/api/download` 委托根目录 `fanqie-desktop.exe`，普通用户在任务被接受时扣次，并写入 `file_size=0` 占位。前端轮询 `/api/jobs`，完成后调用 `/api/finish_download`；后端另有定时校验、文件同步和占位修复。修改重试时须保留复用占位不重复扣次、管理员不扣次的行为。桌面程序历史背景见[补丁记录](docs/exe参数设置.md)，当前行为以 `start_exe()` 为准。
+- **番茄：搜索/详情走 exe，正文由后端 Python 下载器生成。** `/api/search`、`/api/book_detail` 仍经 CDP 调用根目录 `fanqie-desktop.exe`；`/api/download` 在 Flask 内用 [fanqie_py.py](backend/fanqie_py.py)（封装 [vendor/fanqie_all.py](backend/vendor/fanqie_all.py)）直接取正文，同一时刻只跑一个下载任务；任务内部对正文做 3 路并行（每线程独立 Pace，设备池用 `_LockedPool` 按线程租用），待下载不足 8 章时仍走上游串行 `do_download`。任务状态暂存在进程内并并入 `/api/jobs`；普通用户在任务创建时扣次并写入 `file_size=0` 占位，完成后补写真实文件。限流导致部分章节缺失时任务标记 `partial`，文件仍可下载，缺失明细存入 `downloads` 记录；`/api/download/retry` 复用章节缓存只补缺失章节，不扣次、不新建记录。修改时须保留复用占位不重复扣次、管理员不扣次、补全不扣次的行为。桌面程序内容接口自 2026-12 起被上游签名变更打断，补丁与版本记录见[exe 参数](docs/exe参数设置.md)。
 - **七猫：同一请求生成文件。** `/api/qimao/download` 使用 [QimaoApiClient](backend/qimao_api.py) 获取书籍和章节，由 [QimaoBookDownloader](backend/qimao_downloader.py) 生成 TXT/EPUB。写入文件后才更新配额和下载记录，不走番茄任务队列。
 - **取回与分卷。** [FilesPage.vue](frontend/src/pages/FilesPage.vue) 根据记录的 `source` 选择取回接口。TXT 分卷免费，任务状态保存在 Flask 进程内，重启后任务 ID 失效；产物位于 `data/novel_cache/split/`。
 
 ## 数据、升级与备份
 
-正式库为 `data/app.db`，小说正文在 `data/novel_cache/`。番茄桌面程序先写用户下载目录 `Downloads/FanqieNovels`，再同步到 Web 文件目录；七猫直接写 Web 文件目录。升级旧部署前先停服，把服务器自己的 `app.db` 和 `web_downloads/` 备份到仓库外，再分别迁移到这两个新位置：只有库没有正文，历史记录仍在但文件可能无法取回。
+正式库为 `data/app.db`，小说正文在 `data/novel_cache/`。番茄 Python 下载器与七猫都直接写 Web 文件目录；旧版 exe 路径仍会先写 `Downloads/FanqieNovels` 再同步。Python 下载器的设备池和章节缓存位于 `data/fanqie_py/`。升级旧部署前先停服，把服务器自己的 `app.db` 和 `web_downloads/` 备份到仓库外，再分别迁移到这两个新位置：只有库没有正文，历史记录仍在但文件可能无法取回。
 
 [定时备份批处理](script/backup/backup_db_daily.bat) 调用[邮件备份脚本](script/backup/backup_db.py)，不经过 Flask。它备份数据库，不备份小说正文；配置优先读取仓库根的 `config_backup.json`，其次读取脚本同目录配置，日志写入 `logs/backup_db.log`。书源链接示例见 [docs/链接url.txt](docs/链接url.txt)。
